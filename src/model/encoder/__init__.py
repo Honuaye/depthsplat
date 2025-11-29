@@ -1,15 +1,17 @@
 from typing import Optional
 
 from .encoder import Encoder
-from .encoder_depthsplat import EncoderDepthSplat, EncoderDepthSplatCfg
+# from .encoder_geofdn import EncoderGeoFDN, EncoderGeoFDNCfg
+from .encoder_sparse_promptda import EncoderSparsePromptDA, EncoderSparsePromptDACfg
 from .visualization.encoder_visualizer import EncoderVisualizer
-from .visualization.encoder_visualizer_depthsplat import EncoderVisualizerDepthSplat
+# from .visualization.encoder_visualizer_geofdn import EncoderVisualizerGeoFDN
 
 ENCODERS = {
-    "depthsplat": (EncoderDepthSplat, EncoderVisualizerDepthSplat),
+    # "geofdn": (EncoderGeoFDN, EncoderVisualizerGeoFDN),
+    "sparse_promptda": (EncoderSparsePromptDA, None),
 }
 
-EncoderCfg = EncoderDepthSplatCfg
+EncoderCfg =  EncoderSparsePromptDACfg
 
 
 def get_encoder(cfg: EncoderCfg) -> tuple[Encoder, Optional[EncoderVisualizer]]:

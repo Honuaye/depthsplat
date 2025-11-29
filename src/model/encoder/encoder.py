@@ -1,11 +1,20 @@
+from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from typing import Generic, TypeVar
 
-from torch import nn
+from jaxtyping import Float
+from torch import Tensor, nn
 
-from ...dataset.types import BatchedViews, DataShim
+from src.dataset.types import BatchedViews, DataShim
 from ..types import Gaussians
 
+
+@dataclass
+class EncoderOutput:
+    gaussian: Gaussians
+    lidar_mask: Float[Tensor, "batch view 1 h w"]
+    
+    
 T = TypeVar("T")
 
 
@@ -21,9 +30,10 @@ class Encoder(nn.Module, ABC, Generic[T]):
         self,
         context: BatchedViews,
         deterministic: bool,
-    ) -> Gaussians:
+    ) -> EncoderOutput:
         pass
 
     def get_data_shim(self) -> DataShim:
         """The default shim doesn't modify the batch."""
         return lambda x: x
+
