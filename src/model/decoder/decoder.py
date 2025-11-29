@@ -20,6 +20,7 @@ DepthRenderingMode = Literal[
 class DecoderOutput:
     color: Float[Tensor, "batch view 3 height width"]
     depth: Float[Tensor, "batch view height width"] | None
+    mask: Float[Tensor, "batch view height width"] | None = None
 
 
 T = TypeVar("T")
@@ -44,5 +45,8 @@ class Decoder(nn.Module, ABC, Generic[T]):
         far: Float[Tensor, "batch view"],
         image_shape: tuple[int, int],
         depth_mode: DepthRenderingMode | None = None,
+        shift_trans: Float[Tensor, "batch view 4 4"] | None = None,
+        trans_type: str = "shift",
     ) -> DecoderOutput:
         pass
+
