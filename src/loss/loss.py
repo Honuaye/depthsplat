@@ -28,9 +28,10 @@ class Loss(nn.Module, ABC, Generic[T_cfg, T_wrapper]):
     @abstractmethod
     def forward(
         self,
-        prediction: DecoderOutput,
-        batch: BatchedExample,
+        prediction: Float[Tensor, "batch view c h w"],
+        gt: Float[Tensor, "batch view c h w"],
         gaussians: Gaussians,
         global_step: int,
     ) -> Float[Tensor, ""]:
         pass
+
