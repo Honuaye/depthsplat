@@ -12,6 +12,8 @@ from matplotlib.figure import Figure
 from PIL import Image
 from torch import Tensor
 
+from src.visualization.vis_depth import viz_depth_tensor
+
 FloatImage = Union[
     Float[Tensor, "height width"],
     Float[Tensor, "channel height width"],
@@ -77,7 +79,8 @@ def load_image(
 def save_video(
     images: list[FloatImage],
     path: Union[Path, str],
-    fps: None | int = None
+    is_depth: bool,
+    fps: int = 10
 ) -> None:
     """Save an image. Assumed to be in range 0-1."""
 
@@ -85,20 +88,25 @@ def save_video(
     path = Path(path)
     path.parent.mkdir(exist_ok=True, parents=True)
 
-    # Save the image.
-    # Image.fromarray(prep_image(image)).save(path)
     frames = []
     for image in images:
-        frames.append(prep_image(image))
+        if is_depth:
+            disp = (1.0 / image).cpu()
+            image_ = viz_depth_tensor(disp, return_numpy=True) 
+        else:
+            image_ = prep_image(image) 
+        frames.append(image_)
 
-    outputdict = {'-pix_fmt': 'yuv420p', '-crf': '23',
-                  '-vf': f'setpts=1.*PTS'}
-                  
-    if fps is not None:
-        outputdict.update({'-r': str(fps)})
-
-    writer = skvideo.io.FFmpegWriter(path,
-                                     outputdict=outputdict)
+    writer = skvideo.io.FFmpegWriter(
+        path,
+        inputdict={'-r': str(fps)},
+        outputdict={
+            '-pix_fmt': 'yuv420p', 
+            '-crf': '21',
+            '-r': str(fps),
+            # '-vf': f'setpts=1.*PTS'
+        }
+    )
     for frame in frames:
         writer.writeFrame(frame)
     writer.close()
