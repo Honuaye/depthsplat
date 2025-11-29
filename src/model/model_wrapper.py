@@ -2,10 +2,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
 
-import moviepy.editor as mpy
+import moviepy as mpy
 import torch
 import wandb
-from einops import pack, rearrange, repeat, einsum
+from einops import pack, rearrange, repeat
 from jaxtyping import Float
 from pytorch_lightning import LightningModule
 from pytorch_lightning.loggers.wandb import WandbLogger
@@ -13,15 +13,10 @@ from pytorch_lightning.utilities import rank_zero_only
 from torch import Tensor, nn, optim
 import numpy as np
 import json
-import os
-import time
-from tqdm import tqdm
-import torch.nn.functional as F
-import math
 
-from ..dataset.data_module import get_data_shim
+from ..model.types import Gaussians
 from ..dataset.types import BatchedExample
-from ..dataset import DatasetCfg
+from ..dataset import DatasetCfg, get_data_shim
 from ..evaluation.metrics import compute_lpips, compute_psnr, compute_ssim
 from ..global_cfg import get_cfg
 from ..loss import Loss
@@ -29,6 +24,7 @@ from ..misc.benchmarker import Benchmarker
 from ..misc.image_io import prep_image, save_image, save_video
 from ..misc.LocalLogger import LOG_PATH, LocalLogger
 from ..misc.step_tracker import StepTracker
+from ..misc.utils import vis_depth_map
 from ..visualization.annotation import add_label
 from ..visualization.camera_trajectory.interpolation import (
     interpolate_extrinsics,
@@ -38,62 +34,61 @@ from ..visualization.camera_trajectory.wobble import (
     generate_wobble,
     generate_wobble_transformation,
 )
+from ..visualization.camera_trajectory.shift import (
+    generate_shift,
+    generate_shift_transformation,
+)
+from ..visualization.camera_trajectory.spin import generate_spin
 from ..visualization.color_map import apply_color_map_to_image
 from ..visualization.layout import add_border, hcat, vcat
+from ..visualization import layout
 from ..visualization.validation_in_3d import render_cameras, render_projections
-from .decoder.decoder import Decoder, DepthRenderingMode, DecoderOutput
+from .decoder.decoder import Decoder, DepthRenderingMode
 from .encoder import Encoder
 from .encoder.visualization.encoder_visualizer import EncoderVisualizer
-from src.visualization.vis_depth import viz_depth_tensor
-from PIL import Image
-from ..misc.stablize_camera import render_stabilization_path
-from .ply_export import save_gaussian_ply
+from .encoder.backbone.unimatch.geometry import coords_grid
 
-
+from src.geometry.projection import sample_image_grid, get_world_rays
+from src.misc.ply_export import export_ply
+from gsplat import rasterization
 @dataclass
 class OptimizerCfg:
     lr: float
+    T_0: int
+    T_mult: int
     warm_up_steps: int
-    lr_monodepth: float
     weight_decay: float
-
+    cosine_lr: bool = True
 
 @dataclass
 class TestCfg:
     output_path: Path
     compute_scores: bool
+    crop_range_h: list | None
+    crop_range_w: list | None
+    save_encoder_depth: bool
     save_image: bool
     save_video: bool
-    eval_time_skip_steps: int
-    save_gt_image: bool
-    save_input_images: bool
-    save_depth: bool
-    save_depth_concat_img: bool
-    save_depth_npy: bool
+    novel_view_video: bool
+    novel_view_video_every_n_batches: int
+    novel_view_video_with_pcd: bool
     save_gaussian: bool
-    render_chunk_size: int | None
-    stablize_camera: bool
-    stab_camera_kernel: int
-
+    lane_shift: bool
+    lane_shift_step: list[float]  # 改为数组
+    lane_rotate: bool
+    lane_rotate_step: list[float]  # 旋转角度数组（角度）
+    eval_time_skip_steps: int
+    test_cur_with_cur: bool
 
 @dataclass
 class TrainCfg:
     depth_mode: DepthRenderingMode | None
     extended_visualization: bool
     print_log_every_n_steps: int
-    eval_model_every_n_val: int
-    eval_data_length: int
-    eval_deterministic: bool
-    eval_time_skip_steps: int
-    eval_save_model: bool
-    l1_loss: bool
-    intermediate_loss_weight: float
-    no_viz_video: bool
-    viz_depth: bool
-    forward_depth_only: bool
-    train_ignore_large_loss: float
-    no_log_projections: bool
-
+    validate_log_imgs_every_n_batches: int
+    validate_log_videos_every_n_batches: int
+    validate_log_cameras: bool
+    validate_log_projections: bool
 
 @runtime_checkable
 class TrajectoryFn(Protocol):
@@ -106,7 +101,6 @@ class TrajectoryFn(Protocol):
     ]:
         pass
 
-
 class ModelWrapper(LightningModule):
     logger: Optional[WandbLogger]
     encoder: nn.Module
@@ -117,7 +111,6 @@ class ModelWrapper(LightningModule):
     test_cfg: TestCfg
     train_cfg: TrainCfg
     step_tracker: StepTracker | None
-    eval_data_cfg: Optional[DatasetCfg | None]
 
     def __init__(
         self,
@@ -129,222 +122,121 @@ class ModelWrapper(LightningModule):
         decoder: Decoder,
         losses: list[Loss],
         step_tracker: StepTracker | None,
-        eval_data_cfg: Optional[DatasetCfg | None] = None,
     ) -> None:
         super().__init__()
         self.optimizer_cfg = optimizer_cfg
         self.test_cfg = test_cfg
         self.train_cfg = train_cfg
+        self.crop_h = test_cfg.crop_range_h
+        self.crop_w = test_cfg.crop_range_w
         self.step_tracker = step_tracker
-        self.eval_data_cfg = eval_data_cfg
-
         # Set up the model.
         self.encoder = encoder
         self.encoder_visualizer = encoder_visualizer
         self.decoder = decoder
         self.data_shim = get_data_shim(self.encoder)
         self.losses = nn.ModuleList(losses)
-
         # This is used for testing.
         self.benchmarker = Benchmarker()
-        self.eval_cnt = 0
-
+        self.prob_image = []
+        self.prob_depth = []
+        self.prob_encoder_depths = []
+        self.prob_image_shift = []
+        self.prob_depth_shift = []
+        self.prob_image_shift_dict = {}
+        self.prob_image_rotate = []
+        self.prob_depth_rotate = []
+        self.prob_image_rotate_dict = {}
+        self.scene = None
         if self.test_cfg.compute_scores:
             self.test_step_outputs = {}
             self.time_skip_steps_dict = {"encoder": 0, "decoder": 0}
 
     def training_step(self, batch, batch_idx):
         batch: BatchedExample = self.data_shim(batch)
-        _, _, _, h, w = batch["target"]["image"].shape
+        b, v, _, h, w = batch["target"]["image"].shape
 
         # Run the model.
-        gaussians = self.encoder(
-            batch["context"], self.global_step, False, scene_names=batch["scene"]
+        encoder_output = self.encoder(
+            batch["context"], self.global_step, False
         )
-
-        if isinstance(gaussians, dict):
-            pred_depths = gaussians["depths"]
-            gaussians = gaussians["gaussians"]
-
-        supervise_intermediate_depth = False
-
-        if gaussians.means.size(0) != batch["target"]["extrinsics"].size(0):
-            supervise_intermediate_depth = True
-            assert gaussians.means.size(0) % batch["target"]["extrinsics"].size(0) == 0
-            num_depths = gaussians.means.size(0) // batch["target"]["extrinsics"].size(
-                0
-            )
-            # add loss to intermediate depth predictions
-            target_extrinsics = torch.cat(
-                [batch["target"]["extrinsics"]] * num_depths, dim=0
-            )
-            target_intrinsics = torch.cat(
-                [batch["target"]["intrinsics"]] * num_depths, dim=0
-            )
-            target_near = torch.cat([batch["target"]["near"]] * num_depths, dim=0)
-            target_far = torch.cat([batch["target"]["far"]] * num_depths, dim=0)
-
-            output_all = self.decoder.forward(
-                gaussians,
-                target_extrinsics,
-                target_intrinsics,
-                target_near,
-                target_far,
-                (h, w),
-                depth_mode=self.train_cfg.depth_mode,
-            )
-            # split
-            batch_size = batch["target"]["extrinsics"].size(0)
-            # order: intermediate depth, final depth
-            output_intermediate = DecoderOutput(
-                color=output_all.color[:-batch_size],
-                depth=(
-                    output_all.depth[:-batch_size]
-                    if output_all.depth is not None
-                    else None
-                ),
-            )
-            output = DecoderOutput(
-                color=output_all.color[-batch_size:],
-                depth=(
-                    output_all.depth[-batch_size:]
-                    if output_all.depth is not None
-                    else None
-                ),
-            )
-
-        else:
-            output = self.decoder.forward(
-                gaussians,
-                batch["target"]["extrinsics"],
-                batch["target"]["intrinsics"],
-                batch["target"]["near"],
-                batch["target"]["far"],
-                (h, w),
-                depth_mode=self.train_cfg.depth_mode,
-            )
-
+        extrinsics = torch.cat([batch["target"]["extrinsics"], batch["context"]["extrinsics"]], dim=1)
+        intrinsics = torch.cat([batch["target"]["intrinsics"], batch["context"]["intrinsics"]], dim=1)
+        near = torch.cat(
+            [repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v), batch["context"]["near"]],
+            dim=1
+        )
+        far = torch.cat(
+            [repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v), batch["context"]["far"]],
+            dim=1
+        )
+        output = self.decoder.forward(
+            encoder_output["gaussians"],
+            extrinsics,
+            intrinsics,
+            near,
+            far,
+            (h, w),
+            depth_mode=self.train_cfg.depth_mode,
+        )
+        context_gt = batch["context"]["image"]
         target_gt = batch["target"]["image"]
+
+        # TODO: ONLY SUPPORT SINGLE VIEW FOR NOW
+        context_id = batch["context"]["index"][0] # [B, V] -> [V] = [1]
+        target_id = batch["target"]["index"][0] # [B, V] -> [V] = [1]
+        
+        # Get visibility mask if available (new tensor format)
+        visibility_mask = None
+        if 'visibility_masks' in batch:
+            # visibility_masks shape: [B, num_contexts, num_targets, H, W]
+            visibility_mask = batch['visibility_masks'][:, 0, 0] # [B, H, W] For single context and target view
+            visibility_mask = rearrange(visibility_mask, 'b h w -> b 1 h w')  # [B, H, W] -> [B, C, H, W]
 
         # Compute metrics.
         psnr_probabilistic = compute_psnr(
             rearrange(target_gt, "b v c h w -> (b v) c h w"),
-            rearrange(output.color, "b v c h w -> (b v) c h w"),
+            rearrange(output.color[:, :v], "b v c h w -> (b v) c h w"), # target
+            visibility_mask
         )
-        self.log("train/psnr", psnr_probabilistic.mean())
+        self.log("train/psnr_probabilistic", psnr_probabilistic.detach().cpu().numpy().mean())
+
+        geometric_overlap = batch["geometric_overlap"]
+        self.log("train/geometric_overlap_min", geometric_overlap.detach().cpu().numpy().min())
+        self.log("train/geometric_overlap_max", geometric_overlap.detach().cpu().numpy().max())
 
         # Compute and log loss.
         total_loss = 0
-
-        valid_depth_mask = None
-
         for loss_fn in self.losses:
-            if loss_fn.name == "mse":
-                loss = loss_fn.forward(
-                    output,
-                    batch,
-                    gaussians,
-                    self.global_step,
-                    l1_loss=self.train_cfg.l1_loss,
-                    clamp_large_error=self.train_cfg.train_ignore_large_loss,
-                    valid_depth_mask=valid_depth_mask,
-                )
-            else:
-                loss = loss_fn.forward(
-                    output,
-                    batch,
-                    gaussians,
-                    self.global_step,
-                    valid_depth_mask=valid_depth_mask,
-                )
-            self.log(f"loss/{loss_fn.name}", loss)
-            total_loss = total_loss + loss
+            loss_target = loss_fn.forward(output.color[:, :v], # target
+                                          target_gt, 
+                                          encoder_output["gaussians"], 
+                                          self.global_step, 
+                                          depth=None if self.train_cfg.depth_mode is None else output.depth[:, :v], 
+                                          mask=visibility_mask.unsqueeze(1) # [B, 1, H, W] -> [B, 1, 1, H, W]
+                                          )
+            loss_context = loss_fn.forward(output.color[:, v:], # context
+                                           context_gt, 
+                                           encoder_output["gaussians"], 
+                                           self.global_step
+                                           )
+            self.log(f"loss/{loss_fn.name}", loss_target.detach().cpu() + loss_context.detach().cpu())
+            self.log(f"loss/{loss_fn.name}_target", loss_target.detach().cpu())
+            self.log(f"loss/{loss_fn.name}_context", loss_context.detach().cpu())
+            total_loss = total_loss + loss_target * 0.3 + loss_context
+        self.log("loss/total", total_loss.detach().cpu())
 
-        # color loss on intermediate output
-        if supervise_intermediate_depth:
-            for loss_fn in self.losses:
-                if output_intermediate.color.size(0) != batch_size:
-                    assert output_intermediate.color.size(0) % batch_size == 0
-                    num_intermediate = output_intermediate.color.size(0) // batch_size
-                    intermediate_loss = 0
-                    for i in range(num_intermediate):
-                        curr_output = DecoderOutput(
-                            color=output_intermediate.color[
-                                (batch_size * i) : (batch_size * (i + 1))
-                            ],
-                            depth=(
-                                output_intermediate.depth[
-                                    (batch_size * i) : (batch_size * (i + 1))
-                                ]
-                                if output_intermediate.depth is not None
-                                else None
-                            ),
-                        )
-                        curr_loss_weight = self.train_cfg.intermediate_loss_weight ** (
-                            num_intermediate - i
-                        )
-
-                        if loss_fn.name == "mse":
-                            loss = loss_fn.forward(
-                                curr_output,
-                                batch,
-                                gaussians,
-                                self.global_step,
-                                l1_loss=self.train_cfg.l1_loss,
-                                clamp_large_error=self.train_cfg.train_ignore_large_loss,
-                                valid_depth_mask=valid_depth_mask,
-                            )
-                        else:
-                            loss = loss_fn.forward(
-                                curr_output,
-                                batch,
-                                gaussians,
-                                self.global_step,
-                                valid_depth_mask=valid_depth_mask,
-                            )
-
-                        intermediate_loss = intermediate_loss + curr_loss_weight * loss
-
-                    self.log(f"loss/{loss_fn.name}_intermediate", intermediate_loss)
-                    total_loss = total_loss + intermediate_loss
-                else:
-                    if loss_fn.name == "mse":
-                        loss = loss_fn.forward(
-                            output_intermediate,
-                            batch,
-                            gaussians,
-                            self.global_step,
-                            l1_loss=self.train_cfg.l1_loss,
-                            clamp_large_error=self.train_cfg.train_ignore_large_loss,
-                            valid_depth_mask=valid_depth_mask,
-                        )
-                    else:
-                        loss = loss_fn.forward(
-                            output_intermediate,
-                            batch,
-                            gaussians,
-                            self.global_step,
-                            valid_depth_mask=valid_depth_mask,
-                        )
-                    self.log(f"loss/{loss_fn.name}_intermediate", loss)
-                    total_loss = (
-                        total_loss + self.train_cfg.intermediate_loss_weight * loss
-                    )
-
-        self.log("loss/total", total_loss)
-
-        if (
-            self.global_rank == 0
-            and self.global_step % self.train_cfg.print_log_every_n_steps == 0
-        ):
-            print(
-                f"train step {self.global_step}; "
-                f"scene = {[x[:20] for x in batch['scene']]}; "
-                f"context = {batch['context']['index'].tolist()}; "
-                f"bound = [{batch['context']['near'].detach().cpu().numpy().mean()} "
-                f"{batch['context']['far'].detach().cpu().numpy().mean()}]; "
-                f"loss = {total_loss:.6f}"
-            )
+        # if (
+        #     self.global_rank == 0
+        #     and self.global_step % self.train_cfg.print_log_every_n_steps == 0
+        # ):
+        #     print(
+        #         f"train step {self.global_step}; "
+        #         f"scene = {[x[:20] for x in batch['scene']]}; "
+        #         # f"bound = [{batch['context']['near'].detach().cpu().numpy().mean()} "
+        #         # f"{batch['context']['far'].detach().cpu().numpy().mean()}]; "
+        #         f"loss = {total_loss:.6f}"
+        #     )
         self.log("info/near", batch["context"]["near"].detach().cpu().numpy().mean())
         self.log("info/far", batch["context"]["far"].detach().cpu().numpy().mean())
         self.log("info/global_step", self.global_step)  # hack for ckpt monitor
@@ -353,9 +245,6 @@ class ModelWrapper(LightningModule):
         if self.step_tracker is not None:
             self.step_tracker.set_step(self.global_step)
 
-        if self.global_step == 5 and self.global_rank == 0:
-            os.system("nvidia-smi")
-
         return total_loss
 
     def test_step(self, batch, batch_idx):
@@ -363,200 +252,204 @@ class ModelWrapper(LightningModule):
         b, v, _, h, w = batch["target"]["image"].shape
         assert b == 1
 
-        pred_depths = None
-
-        # save input views for visualization
-        if self.test_cfg.save_input_images:
-            (scene,) = batch["scene"]
-            self.test_cfg.output_path = os.path.join(get_cfg()["output_dir"], "metrics")
-            path = Path(get_cfg()["output_dir"])
-
-            input_images = batch["context"]["image"][0]  # [V, 3, H, W]
-            index = batch["context"]["index"][0]
-            for idx, color in zip(index, input_images):
-                save_image(color, path / "images" / scene / f"color/input_{idx:0>6}.png")
-
-        # save depth vis
-        if self.test_cfg.save_depth or self.test_cfg.save_gaussian:
-            visualization_dump = {}
-        else:
-            visualization_dump = None
-
         # Render Gaussians.
         with self.benchmarker.time("encoder"):
-            gaussians = self.encoder(
+            encoder_output = self.encoder(
                 batch["context"],
                 self.global_step,
                 deterministic=False,
-                visualization_dump=visualization_dump,
             )
-
-            if isinstance(gaussians, dict):
-                pred_depths = gaussians["depths"]
-                if "depth" in batch["context"]:
-                    depth_gt = batch["context"]["depth"]
-                gaussians = gaussians["gaussians"]
-
-        # save gaussians
-        if self.test_cfg.save_gaussian:
-            scene = batch["scene"][0]
-            save_path = Path(get_cfg()['output_dir']) / 'gaussians' / (scene + '.ply')
-            save_gaussian_ply(gaussians, visualization_dump, batch, save_path)
-
-        if not self.train_cfg.forward_depth_only:
+        if self.test_cfg.test_cur_with_cur:
             with self.benchmarker.time("decoder", num_calls=v):
-
-                camera_poses = batch["target"]["extrinsics"]
-
-                if self.test_cfg.stablize_camera:
-                    stable_poses = render_stabilization_path(
-                        camera_poses[0].detach().cpu().numpy(),
-                        k_size=self.test_cfg.stab_camera_kernel,
-                    )
-
-                    stable_poses = list(
-                        map(
-                            lambda x: np.concatenate(
-                                (x, np.array([[0.0, 0.0, 0.0, 1.0]])), axis=0
-                            ),
-                            stable_poses,
-                        )
-                    )
-                    stable_poses = torch.from_numpy(np.stack(stable_poses, axis=0)).to(
-                        camera_poses
-                    )
-                    camera_poses = stable_poses.unsqueeze(0)
-
-                if self.test_cfg.render_chunk_size is not None:
-                    chunk_size = self.test_cfg.render_chunk_size
-                    num_chunks = math.ceil(camera_poses.shape[1] / chunk_size)
-
-                    output = None
-                    for i in range(num_chunks):
-                        start = chunk_size * i
-                        end = chunk_size * (i + 1)
-
-                        render_intrinsics = batch["target"]["intrinsics"]
-                        render_near = batch["target"]["near"]
-                        render_far = batch["target"]["far"]
-
-                        curr_output = self.decoder.forward(
-                            gaussians,
-                            camera_poses[:, start:end],
-                            render_intrinsics[:, start:end],
-                            render_near[:, start:end],
-                            render_far[:, start:end],
-                            (h, w),
-                            depth_mode=None,
-                        )
-
-                        if i == 0:
-                            output = curr_output
-                        else:
-                            # ignore depth
-                            output.color = torch.cat(
-                                (output.color, curr_output.color), dim=1
-                            )
-
-                else:
-                    output = self.decoder.forward(
-                        gaussians,
-                        camera_poses,
-                        batch["target"]["intrinsics"],
-                        batch["target"]["near"],
-                        batch["target"]["far"],
-                        (h, w),
-                        depth_mode=None,
-                    )
-
+                output = self.decoder.forward(
+                    encoder_output["gaussians"],
+                    batch["context"]["extrinsics"],
+                    batch["context"]["intrinsics"],
+                    repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+                    repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+                    (h, w),
+                    depth_mode="depth",
+                )
+        else:
+            with self.benchmarker.time("decoder", num_calls=v):
+                output = self.decoder.forward(
+                    encoder_output["gaussians"],
+                    batch["target"]["extrinsics"],
+                    batch["target"]["intrinsics"],
+                    repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+                    repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+                    (h, w),
+                    depth_mode="depth",
+                )
         (scene,) = batch["scene"]
-        self.test_cfg.output_path = os.path.join(get_cfg()["output_dir"], "metrics")
-        path = Path(get_cfg()["output_dir"])
+        self.scene = scene
+        name = get_cfg()["wandb"]["name"]
+        path = self.test_cfg.output_path / name
+        
+        images_prob = output.color[0].clone()
+        depths_prob = output.depth[0].clone()
+        rgb_gt = batch["target"]["image"][0].clone()
 
-        # save depth
-        if self.test_cfg.save_depth:
-            if self.train_cfg.forward_depth_only:
-                depth = pred_depths[0].cpu().detach()  # [V, H, W]
-            else:
-                depth = (
-                    visualization_dump["depth"][0, :, :, :, 0, 0].cpu().detach()
-                )  # [V, H, W]
+        if self.test_cfg.test_cur_with_cur:
+            rgb_gt = batch["context"]["image"][0].clone()
+        else:
+            rgb_gt = batch["target"]["image"][0].clone()
 
-            index = batch["context"]["index"][0]
+        if self.test_cfg.save_encoder_depth:
+            # Save encoder depth if configured
+            self.prob_encoder_depths.append(encoder_output["depth"][0].clone())
+            if self.test_cfg.save_image:
+                for image_name, depth in zip(batch["context"]["image_name"][0], encoder_output["depth"][0]):
+                    image_name = image_name.split("/")[-1].split(".")[0]
 
-            if self.test_cfg.save_depth_concat_img:
-                # concat (img0, img1, depth0, depth1)
-                image = batch['context']['image'][0]  # [V, 3, H, W] in [0,1]
-                image = rearrange(image, "b c h w -> h (b w) c")  # [H, VW, 3]
-                image_concat = (image.detach().cpu().numpy() * 255).astype(np.uint8)  # [H, VW, 3]
+                 save_image(vis_depth_map(depth), path / scene / f"encoder_depth/{image_name}.jpg")
 
-                depth_concat = []
+        
+        # save single images
+        for prob_i, prob_d in zip(images_prob, depths_prob):
+            self.prob_image.append(prob_i)
+            self.prob_depth.append(prob_d)
+        
+        if self.test_cfg.lane_shift:
+            # Iterate through each shift step value
+            for shift_step in self.test_cfg.lane_shift_step:
+                tf = torch.eye(4, dtype=torch.float32, device=batch["target"]["image"].device)
+                tf = tf.broadcast_to((b, v, 4, 4)).clone()
+                tf[..., 0, 3] += shift_step # TODO: use intellegent shift step
+                shifted_extrinsics = batch["context"]["extrinsics"].clone()
+                shifted_extrinsics[..., 1, 3] += shift_step
+                with self.benchmarker.time("decoder", num_calls=v):
+                    output_shift = self.decoder.forward(
+                        encoder_output["gaussians"],
+                        shifted_extrinsics,
+                        batch["context"]["intrinsics"],
+                        repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+                        repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+                        (h, w),
+                        depth_mode="depth",
+                    )
+                images_prob_shift = output_shift.color[0].clone()
+                # depths_prob_shift = output_shift.depth[0].clone()
+                
+                # Save images for each shift value
+                if self.test_cfg.save_image:
+                    for image_name, color in zip(batch["context"]["image_name"][0], images_prob_shift):
+                        image_name = image_name.split("/")[-1].split(".")[0]
+                        save_image(color, path / scene / f"pred_shift_{shift_step}/{image_name}.jpg")
+                
+                # save single images for video
+                # for prob_i, prob_d in zip(images_prob_shift, depths_prob_shift):
+                for prob_i in images_prob_shift:
+                    self.prob_image_shift.append(prob_i)
+                    # self.prob_depth_shift.append(prob_d)
 
-            for idx, depth_i in zip(index, depth):
-                depth_viz = viz_depth_tensor(
-                    1.0 / depth_i, return_numpy=True
-                )  # [H, W, 3]
-
-                if self.test_cfg.save_depth_concat_img:
-                    depth_concat.append(depth_viz)
-
-                save_path = path / "images" / scene / "depth" / f"{idx:0>6}.png"
-                save_dir = os.path.dirname(save_path)
-                os.makedirs(save_dir, exist_ok=True)
-                Image.fromarray(depth_viz).save(save_path)
-
-                # save depth as npy
-                if self.test_cfg.save_depth_npy:
-                    depth_npy = depth_i.detach().cpu().numpy()
-                    save_path = path / "images" / scene / "depth" / f"{idx:0>6}.npy"
-                    save_dir = os.path.dirname(save_path)
-                    os.makedirs(save_dir, exist_ok=True)
-                    np.save(save_path, depth_npy)
-
-            if self.test_cfg.save_depth_concat_img:
-                depth_concat = np.concatenate(depth_concat, axis=1)  # [H, VW, 3]
-                concat = np.concatenate((image_concat, depth_concat), axis=0)  # [2H, VW, 3]
-
-                save_path = path / "images" / scene / "depth" /  f"img_depth_{scene}.png"
-                save_dir = os.path.dirname(save_path)
-                os.makedirs(save_dir, exist_ok=True)
-                Image.fromarray(concat).save(save_path)
-
-            if self.train_cfg.forward_depth_only:
-                return
-
-        images_prob = output.color[0]
-        rgb_gt = batch["target"]["image"][0]
+        if self.test_cfg.lane_rotate:
+            # Create rotation transformation matrix around Z-axis
+            for rotate_angle in self.test_cfg.lane_rotate_step:
+                # Convert angle from degrees to radians
+                rotate_rad = np.radians(rotate_angle)
+                c, s = np.cos(rotate_rad), np.sin(rotate_rad)
+                
+                # Create rotation transformation matrix
+                tf_rotate = torch.eye(4, dtype=torch.float32, device=batch["target"]["image"].device)
+                tf_rotate = tf_rotate.broadcast_to((b, v, 4, 4)).clone()
+                tf_rotate[..., 0, 0] = c
+                tf_rotate[..., 0, 1] = -s
+                tf_rotate[..., 1, 0] = s
+                tf_rotate[..., 1, 1] = c
+                
+                with self.benchmarker.time("decoder", num_calls=v):
+                    output_rotate = self.decoder.forward(
+                        encoder_output["gaussians"],
+                        batch["target"]["extrinsics"],
+                        batch["target"]["intrinsics"],
+                        repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+                        repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+                        (h, w),
+                        # depth_mode="depth", # did not implement depth rotate yet
+                        shift_trans=tf_rotate,
+                        trans_type="rotate"
+                    )
+                images_prob_rotate = output_rotate.color[0].clone()
+                # save single images
+                for prob_i in images_prob_rotate:
+                    self.prob_image_rotate.append(prob_i)
 
         # Save images.
         if self.test_cfg.save_image:
-            if self.test_cfg.save_gt_image:
-                for index, color, gt in zip(
-                    batch["target"]["index"][0], images_prob, rgb_gt
-                ):
-                    save_image(color, path / "images" / scene / f"color/{index:0>6}.png")
-                    save_image(gt, path / "images" / scene / f"color/{index:0>6}_gt.png")
-            else:
-                for index, color in zip(batch["target"]["index"][0], images_prob):
-                    save_image(color, path / "images" / scene / f"color/{index:0>6}.png")
+            for image_name, color in zip(batch["target"]["image_name"][0], images_prob):
+                image_name = image_name.split("/")[-1].split(".")[0]
+                save_image(color, path / scene / f"pred/{image_name}.jpg")
+            for image_name, color in zip(batch["target"]["image_name"][0], rgb_gt):
+                image_name = image_name.split("/")[-1].split(".")[0]
+                save_image(color, path / scene / f"target/{image_name}.jpg")
+            # shift images are now saved within the shift loop above
+            if self.test_cfg.lane_rotate:
+                for image_name, color in zip(batch["target"]["image_name"][0], images_prob_rotate):
+                    image_name = image_name.split("/")[-1].split(".")[0]
+                    save_image(color, path / scene / f"pred_rotate/{image_name}.jpg")
+        
+        # save gaussians
+        if self.test_cfg.save_gaussian:
+            scene = batch["scene"][0]
+            image_name = batch["context"]["image_name"][0][0].split("/")[-1].split(".")[0]
+            save_path = path / scene / 'gaussians' / (image_name + '.ply')
+            export_ply(encoder_output["gaussians"].means[0], 
+                       encoder_output["gaussians"].harmonics[0], 
+                       encoder_output["gaussians"].opacities[0], 
+                       save_path,
+                       covariances=encoder_output["gaussians"].covariances[0],
+                       )
 
-        # save video
-        if self.test_cfg.save_video:
-            frame_str = "_".join([str(x.item()) for x in batch["context"]["index"][0]])
-            save_video(
-                [a for a in images_prob],
-                path / "videos" / f"{scene}_frame_{frame_str}.mp4",
-            )
+        if self.test_cfg.novel_view_video and batch_idx % self.test_cfg.novel_view_video_every_n_batches == 0:
+            self.render_video_shift(batch)
+            self.render_video_context2target(batch)
+            self.render_video_interpolation(batch)
+            self.render_video_wobble(batch)
+            if self.train_cfg.extended_visualization:
+                self.render_video_interpolation_exaggerated(batch)
 
         # compute scores
         if self.test_cfg.compute_scores:
             if batch_idx < self.test_cfg.eval_time_skip_steps:
                 self.time_skip_steps_dict["encoder"] += 1
                 self.time_skip_steps_dict["decoder"] += v
+            rgb = images_prob
 
-            if not self.train_cfg.forward_depth_only:
-                rgb = images_prob
-
+            # Get visibility mask for test metrics if available (new tensor format)
+            visibility_mask = None
+            if 'visibility_masks' in batch:
+                # visibility_masks shape: [B, num_contexts, num_targets, H, W]
+                visibility_mask = batch['visibility_masks'][:, 0, 0] # [B, H, W] For single context and target view
+                visibility_mask = rearrange(visibility_mask, 'b h w -> b 1 h w')  # [B, H, W] -> [B, C, H, W]
+                
+            # Add masked metrics if visibility mask is available
+            if visibility_mask is not None:
+                if f"psnr_masked" not in self.test_step_outputs:
+                    self.test_step_outputs[f"psnr_masked"] = []
+                if f"ssim_masked" not in self.test_step_outputs:
+                    self.test_step_outputs[f"ssim_masked"] = []
+                if f"lpips_masked" not in self.test_step_outputs:
+                    self.test_step_outputs[f"lpips_masked"] = []
+                
+                # Apply mask
+                 rgb_gt_masked = rgb_gt * visibility_mask
+                rgb_masked = rgb * visibility_mask
+                
+                # Compute metrics on visible pixels only
+                visible_pixels = visibility_mask.squeeze() > 0  # [H, W]
+                if visible_pixels.sum() > 0:
+                    # For PSNR: compute MSE only on visible pixels
+                    self.test_step_outputs[f"psnr_masked"].append(
+                        compute_psnr(rgb_gt, rgb, visibility_mask).mean().item()
+                    )
+                    self.test_step_outputs[f"ssim_masked"].append(
+                        compute_ssim(rgb_gt_masked, rgb_masked).mean().item()
+                    )
+                    self.test_step_outputs[f"lpips_masked"].append(
+                        compute_lpips(rgb_gt_masked, rgb_masked).mean().item()
+                    )
+            else:
                 if f"psnr" not in self.test_step_outputs:
                     self.test_step_outputs[f"psnr"] = []
                 if f"ssim" not in self.test_step_outputs:
@@ -564,6 +457,7 @@ class ModelWrapper(LightningModule):
                 if f"lpips" not in self.test_step_outputs:
                     self.test_step_outputs[f"lpips"] = []
 
+                # Compute standard metrics
                 self.test_step_outputs[f"psnr"].append(
                     compute_psnr(rgb_gt, rgb).mean().item()
                 )
@@ -575,7 +469,8 @@ class ModelWrapper(LightningModule):
                 )
 
     def on_test_end(self) -> None:
-        out_dir = Path(self.test_cfg.output_path)
+        name = get_cfg()["wandb"]["name"]
+        out_dir = self.test_cfg.output_path / name
         saved_scores = {}
         if self.test_cfg.compute_scores:
             self.benchmarker.dump_memory(out_dir / "peak_memory.json")
@@ -601,303 +496,196 @@ class ModelWrapper(LightningModule):
                 json.dump(saved_scores, f)
             self.benchmarker.clear_history()
         else:
-            self.benchmarker.dump(out_dir / "benchmark.json")
-            self.benchmarker.dump_memory(out_dir / "peak_memory.json")
+            self.benchmarker.dump(self.test_cfg.output_path / name / "benchmark.json")
+            self.benchmarker.dump_memory(
+                self.test_cfg.output_path / name / "peak_memory.json"
+            )
             self.benchmarker.summarize()
 
-    @rank_zero_only
+        # save video
+        if self.test_cfg.save_video:
+            scene = self.scene
+            name = get_cfg()["wandb"]["name"]
+            path = self.test_cfg.output_path / name
+            save_video(
+                [a for a in self.prob_image],
+                path / scene / "video" / f"rgb.mp4",
+                is_depth=False
+            )
+            save_video(
+                [a for a in self.prob_depth],
+                path / scene / "video" / f"depth.mp4",
+                is_depth=True
+            )
+            if self.test_cfg.save_encoder_depth:
+                save_video(
+                    [a.squeeze(0) for a in self.prob_encoder_depths],
+                    path / scene / "video" / f"depth_encoder.mp4",
+                    is_depth=True
+                )
+            # lane shift video
+            if self.test_cfg.lane_shift:
+                save_video(
+                    [a for a in self.prob_image_shift],
+                    path / scene / "video" / f"rgb_shift.mp4",
+                    is_depth=False
+                )
+            # lane rotate video
+            if self.test_cfg.lane_rotate:
+                save_video(
+                    [a for a in self.prob_image_rotate],
+                    path / scene / "video" / f"rgb_rotate.mp4",
+                    is_depth=False
+                )
+                # save_video(
+                #     [a for a in self.prob_depth_shift],
+                #     path / scene / "video" / f"depth_shift_{scene}.mp4",
+                #     is_depth=True
+                # )
+
+
+    # @rank_zero_only
     def validation_step(self, batch, batch_idx):
         batch: BatchedExample = self.data_shim(batch)
-
-        if self.global_rank == 0:
+        if self.global_rank == 0 and batch_idx == 0:
             print(
                 f"validation step {self.global_step}; "
                 f"scene = {[a[:20] for a in batch['scene']]}; "
-                f"context = {batch['context']['index'].tolist()}"
+                # f"context = {batch['context']['index'].tolist()}"
             )
-
-        # Render Gaussians.
-        b, _, _, h, w = batch["target"]["image"].shape
+        b, v, _, h, w = batch["target"]["image"].shape
         assert b == 1
-        gaussians_softmax = self.encoder(
+        visualization_dump = {}
+        encoder_output = self.encoder(
             batch["context"],
             self.global_step,
-            deterministic=False,
+            visualization_dump=visualization_dump,
         )
-
-        pred_depths = None
-
-        if isinstance(gaussians_softmax, dict):
-            pred_depths = gaussians_softmax["depths"]
+        if isinstance(encoder_output, dict):
+            pred_depth = encoder_output["depth"] # [B, V, H, W]
             if "depth" in batch["context"]:
-                depth_gt = batch["context"]["depth"]  # [B, V, H, W]
-            gaussians_softmax = gaussians_softmax["gaussians"]
-
-        if not self.train_cfg.forward_depth_only:
-            output_softmax = self.decoder.forward(
-                gaussians_softmax,
-                batch["target"]["extrinsics"],
-                batch["target"]["intrinsics"],
-                batch["target"]["near"],
-                batch["target"]["far"],
-                (h, w),
-            )
-            rgb_softmax = output_softmax.color[0]
-
-            # Compute validation metrics.
-            rgb_gt = batch["target"]["image"][0]
-            for tag, rgb in zip(("val",), (rgb_softmax,)):
-                psnr = compute_psnr(rgb_gt, rgb).mean()
-                self.log(f"val/psnr_{tag}", psnr)
-                lpips = compute_lpips(rgb_gt, rgb).mean()
-                self.log(f"val/lpips_{tag}", lpips)
-                ssim = compute_ssim(rgb_gt, rgb).mean()
+                depth_gt = batch["context"]["depth"]  # [B, V, C, H, W]
+            gaussians = encoder_output["gaussians"]
+        output_softmax = self.decoder.forward(
+            gaussians,
+            batch["target"]["extrinsics"],
+            batch["target"]["intrinsics"],
+            repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+            repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+            (h, w),
+        )
+        rgb_softmax = output_softmax.color[0] # [B, V, C, H, W] -> [V, C, H, W] = [1, 3, H, W]
+        context_id = batch["context"]["index"][0] # [B, V] -> [V] = [1]
+        target_id = batch["target"]["index"][0] # [B, V] -> [V] = [1]
+        # Get visibility mask (new tensor format)
+        visibility_mask = None
+        if 'visibility_masks' in batch and batch['visibility_masks'].numel() > 0:
+            # visibility_masks shape: [B, num_contexts, num_targets, H, W]
+            visibility_mask = batch['visibility_masks'][:, 0, 0] # [B, H, W] for single context and target view
+        # Compute validation metrics.
+        rgb_gt = batch["target"]["image"][0] # [B, V, C, H, W] -> [V, C, H, W] = [1, 3, H, W]
+        # Apply visibility mask to images before computing metrics
+        visibility_mask = rearrange(visibility_mask, 'b h w -> b 1 h w') # [B, H, W] -> [B, C, H, W]
+        for tag, rgb in zip(("val",), (rgb_softmax,)):
+            # Apply mask to both ground truth and prediction
+            rgb_gt_masked = rgb_gt * visibility_mask
+            rgb_masked = rgb * visibility_mask
+            # Only compute metrics on visible pixels
+            # For masked metrics, we'll reshape and only use visible pixels
+            visible_pixels = visibility_mask.squeeze() > 0  # [H, W]
+            if visible_pixels.sum() > 0:
+                # Compute metrics on visible pixels only
+                # For PSNR: compute MSE only on visible pixels
+                psnr_masked = compute_psnr(rgb_gt, rgb, visibility_mask).mean()
+                self.log(f"val/psnr_{tag}_masked", psnr_masked)
+                # For SSIM and LPIPS, we still need the full images but masked
+                ssim = compute_ssim(rgb_gt_masked, rgb_masked).mean()
                 self.log(f"val/ssim_{tag}", ssim)
+                lpips = compute_lpips(rgb_gt_masked, rgb_masked).mean() 
+                self.log(f"val/lpips_{tag}", lpips)
+            else:
+                # If no visible pixels, log NaN or zero
+                self.log(f"val/psnr_{tag}", float('nan'))
+                self.log(f"val/ssim_{tag}", float('nan'))
+                self.log(f"val/lpips_{tag}", float('nan'))
+            # # Also log unmasked metrics for comparison
+            # psnr = compute_psnr(rgb_gt, rgb).mean() # self.log(f"val/psnr_{tag}", psnr)
 
-        # viz depth
-        if pred_depths is not None:
-            # only visualize predicted depth
-            pred_depths = pred_depths[0]  # [V, H, W]
-
-            # gaussian downsample
-            if pred_depths.shape[1:] != batch["context"]["image"].shape[-2:]:
-                pred_depths = F.interpolate(
-                    pred_depths.unsqueeze(1),
-                    size=batch["context"]["image"].shape[-2:],
-                    mode="bilinear",
-                    align_corners=True,
-                ).squeeze(1)
-
-            inverse_depth_pred = 1.0 / pred_depths
-
-            concat = []
-            for i in range(inverse_depth_pred.size(0)):
-                concat.append(inverse_depth_pred[i])
-
-            concat = torch.cat(concat, dim=1)  # [H, W*N]
-
-            depth_viz = viz_depth_tensor(concat.cpu().detach())  # [3, H, W*N]
-
-            # also concat images
-            input_images = batch["context"]["image"][0]  # [N, 3, H, W]
-            concat_img = [img for img in input_images]
-            concat_img = torch.cat(concat_img, dim=-1) * 255  # [3, H, W*N]
-
-            concat = torch.cat(
-                (concat_img.cpu().detach(), depth_viz), dim=1
-            )  # [3, H*2, W*N]
-
-            self.logger.log_image(
-                "depth",
-                [concat],
-                step=self.global_step,
-                caption=batch["scene"],
-            )
-
-        if not self.train_cfg.forward_depth_only:
+            # # Also log unmasked metrics for comparison
+            # psnr = compute_psnr(rgb_gt, rgb).mean() # self.log(f"val/psnr_{tag}", psnr)
+            # lpips = compute_lpips(rgb_gt, rgb).mean() # self.log(f"val/lpips_{tag}", lpips)
+            # ssim = compute_ssim(rgb_gt, rgb).mean() # self.log(f"val/ssim_{tag}", ssim)
+        if batch_idx % self.train_cfg.validate_log_imgs_every_n_batches == 0:
             # Construct comparison image.
+            context_img = batch["context"]["image"][0] # [B, V, C, H, W] -> [V, C, H, W] = [1, 3, H, W]
+            # context_img_depth = vis_depth_map(pred_depth) # [B, V, C, H, W] = [1, 1, 3, H, W]
+            rgb_gt_masked = rgb_gt * visibility_mask
+            rgb_softmax_masked = rgb_softmax * visibility_mask
+            # Create a 3-channel visualization of the mask for display
+            # mask_vis = visibility_mask.squeeze().unsqueeze(0).repeat(3, 1, 1)  # [3, H, W]
             comparison = hcat(
-                add_label(vcat(*batch["context"]["image"][0]), "Context"),
-                add_label(vcat(*rgb_gt), "Target (Ground Truth)"),
-                add_label(vcat(*rgb_softmax), "Target (Prediction)"),
+                add_label(vcat(*context_img), "Context"),
+                # add_label(vcat(*rgb_gt), "Target (GT)"),
+                add_label(vcat(*rgb_gt_masked), "Target (GT Masked)"),
+                add_label(vcat(*rgb_softmax), "Target (Pred)"),
+                # add_label(vcat(mask_vis), "Visibility Mask"),
+                # add_label(vcat(*rgb_softmax_masked), "Target (Pred Masked)"),
             )
             self.logger.log_image(
                 "comparison",
                 [prep_image(add_border(comparison))],
-                step=self.global_step,
+                # step=self.global_step,
                 caption=batch["scene"],
             )
-
-            if not self.train_cfg.no_log_projections:
+            if self.train_cfg.validate_log_projections:
                 # Render projections and construct projection image.
-                projections = hcat(
-                    *render_projections(
-                        gaussians_softmax,
-                        256,
-                        extra_label="(Prediction)",
-                    )[0]
-                )
+                projections = hcat(*render_projections(gaussians, 256, extra_label="(Softmax)",)[0])
                 self.logger.log_image(
                     "projection",
                     [prep_image(add_border(projections))],
                     step=self.global_step,
                 )
-
+            if self.train_cfg.validate_log_cameras:
                 # Draw cameras.
                 cameras = hcat(*render_cameras(batch, 256))
                 self.logger.log_image(
-                    "cameras", [prep_image(add_border(cameras))], step=self.global_step
+                    "cameras", 
+                    [prep_image(add_border(cameras))], 
+                    step=self.global_step
                 )
-
             if self.encoder_visualizer is not None:
-                for k, image in self.encoder_visualizer.visualize(
-                    batch["context"], self.global_step
-                ).items():
+                for k, image in self.encoder_visualizer.visualize(batch["context"], self.global_step).items():
                     self.logger.log_image(k, [prep_image(image)], step=self.global_step)
 
+        if self.train_cfg.validate_log_videos_every_n_batches > 0 and batch_idx % self.train_cfg.validate_log_videos_every_n_batches == 0:
             # Run video validation step.
-            if not self.train_cfg.no_viz_video:
-                self.render_video_interpolation(batch)
-                self.render_video_wobble(batch)
-                if self.train_cfg.extended_visualization:
-                    self.render_video_interpolation_exaggerated(batch)
-
-    def on_validation_epoch_end(self) -> None:
-        """hack to run the full validation"""
-        if self.trainer.sanity_checking and self.global_rank == 0:
-            print(self.encoder)  # log the model to wandb log files
-
-        if (not self.trainer.sanity_checking) and (self.eval_data_cfg is not None):
-            self.eval_cnt = self.eval_cnt + 1
-            if self.eval_cnt % self.train_cfg.eval_model_every_n_val == 0:
-                # backup current ckpt before running full test sets eval
-                if self.train_cfg.eval_save_model:
-                    ckpt_saved_path = (
-                        self.trainer.checkpoint_callback.format_checkpoint_name(
-                            dict(
-                                epoch=self.trainer.current_epoch,
-                                step=self.trainer.global_step,
-                            )
-                        )
-                    )
-                    backup_dir = str(
-                        Path(ckpt_saved_path).parent.parent / "checkpoints_backups"
-                    )
-                    if self.global_rank == 0:
-                        os.makedirs(backup_dir, exist_ok=True)
-                    ckpt_saved_path = os.path.join(
-                        backup_dir, os.path.basename(ckpt_saved_path)
-                    )
-                    # call save_checkpoint on ALL process as suggested by pytorch_lightning
-                    self.trainer.save_checkpoint(
-                        ckpt_saved_path,
-                        weights_only=True,
-                    )
-                    if self.global_rank == 0:
-                        print(f"backup model to {ckpt_saved_path}.")
-
-                # run full test sets eval on rank=0 device
-                self.run_full_test_sets_eval()
+            self.render_video_shift(batch)
+            self.render_video_context2target(batch)
+            self.render_video_interpolation(batch)
+            self.render_video_wobble(batch)
+            if self.train_cfg.extended_visualization:
+                self.render_video_interpolation_exaggerated(batch)
 
     @rank_zero_only
-    def run_full_test_sets_eval(self) -> None:
-        start_t = time.time()
+    def render_video_shift(self, batch: BatchedExample) -> None:
+        _, v, _, _ = batch["context"]["extrinsics"].shape
 
-        pred_depths = None
-        depth_gt = None
+        def trajectory_fn(t):
+            # Use the first shift step value for video generation
+            shift_step = self.test_cfg.lane_shift_step[0] if self.test_cfg.lane_shift_step else 1.0
+            extrinsics = generate_shift(
+                batch["context"]["extrinsics"][:, 0],
+                t,
+                shift_step
+            )
+            intrinsics = repeat(
+                batch["context"]["intrinsics"][:, 0],
+                "b i j -> b v i j",
+                v=t.shape[0],
+            )
+            return extrinsics, intrinsics
 
-        full_testsets = self.trainer.datamodule.test_dataloader(
-            dataset_cfg=self.eval_data_cfg
-        )
-        scores_dict = {}
-
-        if not self.train_cfg.forward_depth_only:
-            for score_tag in ("psnr", "ssim", "lpips"):
-                scores_dict[score_tag] = {}
-                for method_tag in ("deterministic", "probabilistic"):
-                    scores_dict[score_tag][method_tag] = []
-
-        # evaluate depth
-        if self.train_cfg.viz_depth:
-            for score_tag in ("abs_rel", "rmse", "a1"):
-                scores_dict[score_tag] = {}
-                for method_tag in ("deterministic", "probabilistic"):
-                    scores_dict[score_tag][method_tag] = []
-
-        self.benchmarker.clear_history()
-        time_skip_first_n_steps = min(
-            self.train_cfg.eval_time_skip_steps, len(full_testsets)
-        )
-        time_skip_steps_dict = {"encoder": 0, "decoder": 0}
-        for batch_idx, batch in tqdm(
-            enumerate(full_testsets),
-            total=min(len(full_testsets), self.train_cfg.eval_data_length),
-        ):
-            if batch_idx >= self.train_cfg.eval_data_length:
-                break
-
-            batch = self.data_shim(batch)
-            batch = self.transfer_batch_to_device(batch, "cuda", dataloader_idx=0)
-
-            # Render Gaussians.
-            b, v, _, h, w = batch["target"]["image"].shape
-            assert b == 1
-            if batch_idx < time_skip_first_n_steps:
-                time_skip_steps_dict["encoder"] += 1
-                time_skip_steps_dict["decoder"] += v
-
-            with self.benchmarker.time("encoder"):
-                gaussians_probabilistic = self.encoder(
-                    batch["context"],
-                    self.global_step,
-                    deterministic=False,
-                )
-
-                if isinstance(gaussians_probabilistic, dict):
-                    pred_depths = gaussians_probabilistic["depths"]
-                    if "depth" in batch["context"]:
-                        depth_gt = batch["context"]["depth"]
-                    gaussians_probabilistic = gaussians_probabilistic["gaussians"]
-
-            if not self.train_cfg.forward_depth_only:
-                with self.benchmarker.time("decoder", num_calls=v):
-                    output_probabilistic = self.decoder.forward(
-                        gaussians_probabilistic,
-                        batch["target"]["extrinsics"],
-                        batch["target"]["intrinsics"],
-                        batch["target"]["near"],
-                        batch["target"]["far"],
-                        (h, w),
-                    )
-                rgbs = [output_probabilistic.color[0]]
-                tags = ["probabilistic"]
-
-                if self.train_cfg.eval_deterministic:
-                    gaussians_deterministic = self.encoder(
-                        batch["context"],
-                        self.global_step,
-                        deterministic=True,
-                    )
-                    output_deterministic = self.decoder.forward(
-                        gaussians_deterministic,
-                        batch["target"]["extrinsics"],
-                        batch["target"]["intrinsics"],
-                        batch["target"]["near"],
-                        batch["target"]["far"],
-                        (h, w),
-                    )
-                    rgbs.append(output_deterministic.color[0])
-                    tags.append("deterministic")
-
-                # Compute validation metrics.
-                rgb_gt = batch["target"]["image"][0]
-                for tag, rgb in zip(tags, rgbs):
-                    scores_dict["psnr"][tag].append(
-                        compute_psnr(rgb_gt, rgb).mean().item()
-                    )
-                    scores_dict["lpips"][tag].append(
-                        compute_lpips(rgb_gt, rgb).mean().item()
-                    )
-                    scores_dict["ssim"][tag].append(
-                        compute_ssim(rgb_gt, rgb).mean().item()
-                    )
-
-        # summarise scores and log to logger
-        for score_tag, methods in scores_dict.items():
-            for method_tag, cur_scores in methods.items():
-                if len(cur_scores) > 0:
-                    cur_mean = sum(cur_scores) / len(cur_scores)
-                    self.log(f"test/{score_tag}", cur_mean)
-        # summarise run time
-        for tag, times in self.benchmarker.execution_times.items():
-            times = times[int(time_skip_steps_dict[tag]) :]
-            print(f"{tag}: {len(times)} calls, avg. {np.mean(times)} seconds per call")
-            self.log(f"test/runtime_avg_{tag}", np.mean(times))
-        self.benchmarker.clear_history()
-
-        overall_eval_time = time.time() - start_t
-        print(f"Eval total time cost: {overall_eval_time:.3f}s")
-        self.log("test/runtime_all", overall_eval_time)
+        return self.render_video_generic(batch, trajectory_fn, "shift", num_frames=60)
 
     @rank_zero_only
     def render_video_wobble(self, batch: BatchedExample) -> None:
@@ -927,29 +715,176 @@ class ModelWrapper(LightningModule):
     @rank_zero_only
     def render_video_interpolation(self, batch: BatchedExample) -> None:
         _, v, _, _ = batch["context"]["extrinsics"].shape
+        if v < 2:
+            return
 
         def trajectory_fn(t):
             extrinsics = interpolate_extrinsics(
                 batch["context"]["extrinsics"][0, 0],
-                (
-                    batch["context"]["extrinsics"][0, 1]
-                    if v == 2
-                    else batch["target"]["extrinsics"][0, 0]
-                ),
+                batch["context"]["extrinsics"][0, -1],
                 t,
             )
             intrinsics = interpolate_intrinsics(
                 batch["context"]["intrinsics"][0, 0],
-                (
-                    batch["context"]["intrinsics"][0, 1]
-                    if v == 2
-                    else batch["target"]["intrinsics"][0, 0]
-                ),
+                batch["context"]["intrinsics"][0, -1],
                 t,
             )
             return extrinsics[None], intrinsics[None]
 
         return self.render_video_generic(batch, trajectory_fn, "rgb")
+
+    # ============= 
+
+    @rank_zero_only
+    def render_video_generic(
+        self,
+        batch: BatchedExample,
+        trajectory_fn: TrajectoryFn,
+        name: str,
+        num_frames: int = 30,
+        smooth: bool = True,
+        loop_reverse: bool = True,
+    ) -> None:
+        # Render probabilistic estimate of scene.
+        encoder_output = self.encoder(batch["context"], self.global_step, False)
+        # encoder_output = self.encoder(batch["context"], self.global_step, True)
+        t = torch.linspace(0, 1, num_frames, dtype=torch.float32, device=self.device)
+        if smooth:
+            t = (torch.cos(torch.pi * (t + 1)) + 1) / 2
+
+        extrinsics, intrinsics = trajectory_fn(t)
+        b, v, _, h, w = batch["context"]["image"].shape
+        # TODO: Interpolate near and far planes?
+        near = repeat(batch["context"]["near"][:, 0], "b -> b v", v=num_frames)
+        far = repeat(batch["context"]["far"][:, 0], "b -> b v", v=num_frames)
+        output_prob = self.decoder.forward(
+            encoder_output["gaussians"], extrinsics, intrinsics, near, far, (h, w), "depth"
+        )
+        color = output_prob.color[0].clone()
+        depth = output_prob.depth[0].clone()
+        images_prob = [
+            vcat(rgb, depth)
+            for rgb, depth in zip(color, vis_depth_map(depth))
+        ]
+        if self.test_cfg.novel_view_video_with_pcd:
+            xy_ray, _ = sample_image_grid((h, w), batch["context"]["depth"].device)
+            xy_ray = rearrange(xy_ray, "h w xy -> (h w) () xy") # [338688, 1, 2]
+            xy_ray = rearrange(xy_ray, "r s xy -> () () r s xy")  # [1, 1, 338688, 1, 2]
+            # Use the trajectory extrinsics and intrinsics for the first frame to generate point cloud
+            origins, directions = get_world_rays(rearrange(xy_ray, "b v r srf xy -> b v r srf () xy"), batch["context"]["extrinsics"], batch["context"]["intrinsics"])
+            means = origins + directions * rearrange(encoder_output["depth"], "b v h w -> b v (h w) () ()")[..., None]
+
+            # Create point cloud from depth-rendered points with spherical Gaussians
+            xyzs = rearrange(means, "b v r srf spp xyz -> b (v r srf spp) xyz").float()
+            
+            # Get RGB colors from rendered images, reshape to match points
+            rgb_colors = rearrange(batch["context"]["image"], "b v c h w -> 1 (b v h w) c").float()  # [1, B*V*H*W, 3]
+            
+            # Create spherical Gaussians (point cloud representation)
+            num_points = xyzs.shape[1]
+            device = xyzs.device
+            
+            # Set small uniform scales for spherical appearance
+            scales = torch.full((b, num_points, 3), 0.002, device=device, dtype=torch.float32)
+            
+            # Identity rotations (no rotation)
+            rotations = torch.zeros((b, num_points, 4), device=device, dtype=torch.float32)
+            rotations[..., 0] = 1.0  # w component = 1 for identity quaternion
+            
+            # High opacity for all points
+            opacities = torch.full((b, num_points), 0.9, device=device, dtype=torch.float32)
+            
+            B, V, _, _  = intrinsics.shape
+            test_intr_normalized = intrinsics.float()
+            test_intr = test_intr_normalized.clone()
+            test_intr[:, :, 0] = test_intr_normalized[:, :, 0] * w
+            test_intr[:, :, 1] = test_intr_normalized[:, :, 1] * h
+            rendering, alpha, _ = rasterization(
+                xyzs, rotations, scales, opacities, rgb_colors,
+                extrinsics.float().inverse(), test_intr, w, h, 
+                render_mode="RGB+D", 
+                packed=False,
+                near_plane=1e-10,
+                backgrounds=torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32).unsqueeze(0).unsqueeze(0).repeat(B, V, 1).to(device),
+                rasterize_mode='classic',
+            )  # [B, V, H, W, 4], [B, V, H, W]
+
+            # Extract RGB and depth from point cloud rendering
+            point_cloud_rgb, point_cloud_depth = torch.split(rendering, [3, 1], dim=-1)
+            point_cloud_rgb = point_cloud_rgb.clamp(0.0, 1.0)
+            point_cloud_rgb = point_cloud_rgb.permute(0, 1, 4, 2, 3)
+            point_cloud_depth = point_cloud_depth.squeeze(-1)
+            # Create images from point cloud rendering
+            images_point_cloud = [
+                vcat(rgb, vis_depth_map(depth))
+                for rgb, depth in zip(point_cloud_rgb[0], point_cloud_depth[0])
+            ]
+
+            images = [
+                add_border(
+                    hcat(
+                        add_label(image_prob, "FFGS"),
+                        add_label(image_pc, "Depth Point Cloud"),
+                    )
+                )
+                for image_prob, image_pc in zip(images_prob, images_point_cloud)
+            ]
+        else:
+            images = images_prob
+
+        video = torch.stack(images)
+        video = (video.clip(min=0, max=1) * 255).type(torch.uint8).cpu().numpy()
+        if loop_reverse:
+            video = pack([video, video[::-1][1:-1]], "* c h w")[0]
+                
+        if get_cfg()['mode'] == "test":
+            # In test mode, directly save video without using wandb
+            video = rearrange(video, "frame c h w -> frame h w c")
+            clip = mpy.ImageSequenceClip(list(video), fps=12)
+            dir_name = get_cfg()["wandb"]["name"]
+            out_dir = self.test_cfg.output_path / dir_name / self.scene / "video" / name
+            out_dir.mkdir(exist_ok=True, parents=True)
+            image_name = batch["context"]["image_name"][0][0]
+            image_name = image_name.split("/")[-1].split(".")[0]
+            clip.write_videofile(
+                str(out_dir / f"{image_name}.mp4"), logger=None
+            )
+        else:
+            # Since the PyTorch Lightning doesn't support video logging, log to wandb directly.
+            visualizations = {
+                f"video/{name}": wandb.Video(video[None], fps=12, format="mp4")
+            }
+            try:
+                wandb.log(visualizations)
+            except Exception:
+                assert isinstance(self.logger, LocalLogger)
+                for key, value in visualizations.items():
+                    tensor = value._prepare_video(value.data)
+                    clip = mpy.ImageSequenceClip(list(tensor), fps=12)
+                    dir = LOG_PATH / key
+                    dir.mkdir(exist_ok=True, parents=True)
+                    clip.write_videofile(
+                        str(dir / f"{self.global_step:0>6}.mp4"), logger=None
+                    )
+
+    @rank_zero_only
+    def render_video_context2target(self, batch: BatchedExample) -> None:
+        _, v, _, _ = batch["context"]["extrinsics"].shape
+
+        def trajectory_fn(t):
+            extrinsics = interpolate_extrinsics(
+                batch["context"]["extrinsics"][0, 0],
+                batch["target"]["extrinsics"][0, 0],
+                t,
+            )
+            intrinsics = interpolate_intrinsics(
+                batch["context"]["intrinsics"][0, 0],
+                batch["target"]["intrinsics"][0, 0],
+                t,
+            )
+            return extrinsics[None], intrinsics[None]
+
+        return self.render_video_generic(batch, trajectory_fn, "c2t")
 
     @rank_zero_only
     def render_video_interpolation_exaggerated(self, batch: BatchedExample) -> None:
@@ -997,126 +932,53 @@ class ModelWrapper(LightningModule):
             loop_reverse=False,
         )
 
-    @rank_zero_only
-    def render_video_generic(
-        self,
-        batch: BatchedExample,
-        trajectory_fn: TrajectoryFn,
-        name: str,
-        num_frames: int = 30,
-        smooth: bool = True,
-        loop_reverse: bool = True,
-    ) -> None:
-        # Render probabilistic estimate of scene.
-        gaussians_prob = self.encoder(batch["context"], self.global_step, False)
-        # gaussians_det = self.encoder(batch["context"], self.global_step, True)
-
-        if isinstance(gaussians_prob, dict):
-            gaussians_prob = gaussians_prob["gaussians"]
-
-        t = torch.linspace(0, 1, num_frames, dtype=torch.float32, device=self.device)
-        if smooth:
-            t = (torch.cos(torch.pi * (t + 1)) + 1) / 2
-
-        extrinsics, intrinsics = trajectory_fn(t)
-
-        _, _, _, h, w = batch["context"]["image"].shape
-
-        # Color-map the result.
-        def depth_map(result):
-            near = result[result > 0][:16_000_000].quantile(0.01).log()
-            far = result.view(-1)[:16_000_000].quantile(0.99).log()
-            result = result.log()
-            result = 1 - (result - near) / (far - near)
-            return apply_color_map_to_image(result, "turbo")
-
-        near = repeat(batch["context"]["near"][:, 0], "b -> b v", v=num_frames)
-        far = repeat(batch["context"]["far"][:, 0], "b -> b v", v=num_frames)
-        output_prob = self.decoder.forward(
-            gaussians_prob, extrinsics, intrinsics, near, far, (h, w), "depth"
-        )
-        images_prob = [
-            vcat(rgb, depth)
-            for rgb, depth in zip(output_prob.color[0], depth_map(output_prob.depth[0]))
-        ]
-
-        images = [
-            add_border(
-                hcat(
-                    add_label(image_prob, "Prediction"),
-                )
-            )
-            for image_prob, _ in zip(images_prob, images_prob)
-        ]
-
-        video = torch.stack(images)
-        video = (video.clip(min=0, max=1) * 255).type(torch.uint8).cpu().numpy()
-        if loop_reverse:
-            video = pack([video, video[::-1][1:-1]], "* c h w")[0]
-        visualizations = {
-            f"video/{name}": wandb.Video(video[None], fps=30, format="mp4")
-        }
-
-        # Since the PyTorch Lightning doesn't support video logging, log to wandb directly.
-        try:
-            wandb.log(visualizations)
-        except Exception:
-            assert isinstance(self.logger, LocalLogger)
-            for key, value in visualizations.items():
-                tensor = value._prepare_video(value.data)
-                clip = mpy.ImageSequenceClip(list(tensor), fps=value._fps)
-                dir = LOG_PATH / key
-                dir.mkdir(exist_ok=True, parents=True)
-                clip.write_videofile(
-                    str(dir / f"{self.global_step:0>6}.mp4"), logger=None
-                )
-
     def configure_optimizers(self):
-        if self.optimizer_cfg.lr_monodepth > 0:
-            pretrained_params = []
-            new_params = []
+        # optimizer = optim.Adam(self.parameters(), lr=self.optimizer_cfg.lr)
+        # if self.optimizer_cfg.cosine_lr:
+        #     warm_up = torch.optim.lr_scheduler.OneCycleLR(
+        #                     optimizer, self.optimizer_cfg.lr,
+        #                     self.trainer.max_steps + 10,
+        #                     pct_start=0.01,
+        #                     cycle_momentum=False,
+        #                     anneal_strategy='cos',
+        #                 )
+        # else:
+        #     warm_up_steps = self.optimizer_cfg.warm_up_steps
+        #     warm_up = torch.optim.lr_scheduler.LinearLR(
+        #         optimizer,
+        #         1 / warm_up_steps,
+        #         1,
+        #         total_iters=warm_up_steps,
+        # )
+        # return {
+        #     "optimizer": optimizer,
+        #     "lr_scheduler": {
+        #         "scheduler": warm_up,
+        #         "interval": "step",
+        #         "frequency": 1,
+        #     },
+        # }
+        optimizer = optim.AdamW(
+            self.parameters(),
+            lr=self.optimizer_cfg.lr,
+            weight_decay=self.optimizer_cfg.weight_decay,
+        )
 
-            for name, param in self.named_parameters():
-                if "pretrained" in name:
-                    pretrained_params.append(param)
-                else:
-                    new_params.append(param)
+        # scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        #     optimizer,
+        #     self.optimizer_cfg.lr,
+        #     self.trainer.max_steps + 10,
+        #     pct_start=0.01,
+        #     cycle_momentum=False,
+        #     anneal_strategy="cos",
+        # )
 
-            optimizer = torch.optim.AdamW(
-                [
-                    {
-                        "params": pretrained_params,
-                        "lr": self.optimizer_cfg.lr_monodepth,
-                    },
-                    {"params": new_params, "lr": self.optimizer_cfg.lr},
-                ],
-                weight_decay=self.optimizer_cfg.weight_decay,
-            )
-
-            scheduler = torch.optim.lr_scheduler.OneCycleLR(
-                optimizer,
-                [self.optimizer_cfg.lr_monodepth, self.optimizer_cfg.lr],
-                self.trainer.max_steps + 10,
-                pct_start=0.01,
-                cycle_momentum=False,
-                anneal_strategy="cos",
-            )
-
-        else:
-            optimizer = optim.AdamW(
-                self.parameters(),
-                lr=self.optimizer_cfg.lr,
-                weight_decay=self.optimizer_cfg.weight_decay,
-            )
-
-            scheduler = torch.optim.lr_scheduler.OneCycleLR(
-                optimizer,
-                self.optimizer_cfg.lr,
-                self.trainer.max_steps + 10,
-                pct_start=0.01,
-                cycle_momentum=False,
-                anneal_strategy="cos",
-            )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            optimizer,
+            T_0=self.optimizer_cfg.T_0,
+            T_mult=self.optimizer_cfg.T_mult,
+            eta_min=self.optimizer_cfg.lr * 0.01,
+        )
 
         return {
             "optimizer": optimizer,
@@ -1126,3 +988,134 @@ class ModelWrapper(LightningModule):
                 "frequency": 1,
             },
         }
+
+    #  =========== final
+
+
+    def generate_lane_shift_results(self, batch, batch_idx=None, save_images=True, save_video=True):
+        """
+        Generate lane shift and rotate results for a given batch, and save images and video if requested.
+        Now supports multiple lane_shift_step and lane_rotate_step with separate folders for each transformation.
+        """
+        batch: BatchedExample = self.data_shim(batch)
+        b, v, _, h, w = batch["target"]["image"].shape
+        assert b == 1
+        encoder_output = self.encoder(
+            batch["context"],
+            self.global_step,
+            deterministic=False,
+        )
+        (scene,) = batch["scene"]
+        self.scene = scene
+        path = self.test_cfg.output_path
+        h_start, h_end = (self.crop_h[0], h - self.crop_h[1]) if self.crop_h is not None else (0, h)
+        w_start, w_end = (self.crop_w[0], w - self.crop_w[1]) if self.crop_w is not None else (0, w)
+        all_results = []
+        # Process lane shift
+        if self.test_cfg.lane_shift:
+            for shift in self.test_cfg.lane_shift_step:
+                if shift == 0:
+                    continue
+                # Initialize shift-specific image list if not exists
+                if shift not in self.prob_image_shift_dict:
+                    self.prob_image_shift_dict[shift] = []
+                tf = torch.eye(4, dtype=torch.float32, device=batch["target"]["image"].device)
+                tf = tf.broadcast_to((b, v, 4, 4)).clone()
+                # Use intelligent lane shift direction calculation
+                # Since decoder applies: extrinsics @ shift_trans, we need shift_trans to be in camera coordinates
+                # The lane_shift_direction is already in camera/ego coordinates, so we use it directly
+                shift_direction = torch.tensor(batch["lane_shift_direction"], dtype=torch.float32, device=batch["target"]["image"].device) # This is in camera/ego coordinates
+                ego_pose = batch["target"]["ego_cam_pose"][0][0]
+                cam_to_egos = torch.linalg.inv(ego_pose) @ batch["target"]["extrinsics"]
+                ego_pose[:3, 3] += shift_direction * shift
+                c2w = ego_pose @ cam_to_egos
+                # # Apply the shift in camera coordinates (this will be transformed by extrinsics @ shift_trans)
+                # shift_vector = torch.tensor(shift_direction, dtype=torch.float32, device=batch["target"]["image"].device) * shift
+                # tf[..., :3, 3] += shift_vector
+                output_shift = self.decoder.forward(
+                    encoder_output["gaussians"],
+                    c2w,
+                    batch["target"]["intrinsics"],
+                    repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+                    repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+                    (h, w),
+                    # depth_mode="depth", # did not implement depth shift yet
+                    shift_trans=tf,
+                    trans_type="shift"
+                )
+                images_prob_shift = output_shift.color[0].clone()
+                # Extract mask if available
+                shift_mask = None
+                if output_shift.mask is not None:
+                    shift_mask = output_shift.mask[0].clone()
+                # Create shift-specific folder structure
+                shift_folder = path / f"{scene:0>3}" / f"shift_{shift}"
+                if save_images and self.test_cfg.save_image:
+                    for index, color in zip(batch["target"]["index"][0], images_prob_shift):
+                        filename = f"pred_shift/{batch_idx:0>6}_{index}.png"
+                        save_image(color, shift_folder / filename)
+                    # Save mask if available
+                    if shift_mask is not None:
+                        for index, mask in zip(batch["target"]["index"][0], shift_mask):
+                            mask_img = mask.float()
+                            mask_filename = f"mask_shift/{batch_idx:0>6}_{index}.png"
+                            save_image(mask_img.unsqueeze(0).repeat(3, 1, 1), shift_folder / mask_filename)
+                # Store images for video generation (per shift)
+                for prob_i in images_prob_shift:
+                    self.prob_image_shift_dict[shift].append(prob_i)
+                    self.prob_image_shift.append(prob_i)  # Keep for backward compatibility
+                all_results.append({
+                    "scene": batch["scene"][0],
+                    "type": "shift",
+                    "value": shift,
+                })
+        # Process lane rotate
+        if self.test_cfg.lane_rotate:
+            for rotate_angle in self.test_cfg.lane_rotate_step:
+                if rotate_angle == 0:
+                    continue
+                # Initialize rotate-specific image list if not exists
+                if rotate_angle not in self.prob_image_rotate_dict:
+                    self.prob_image_rotate_dict[rotate_angle] = []
+                # Create rotation transformation matrix around Z-axis
+                # Convert angle from degrees to radians
+                rotate_rad = np.radians(rotate_angle)
+                c, s = np.cos(rotate_rad), np.sin(rotate_rad)
+                # Create rotation transformation matrix
+                tf_rotate = torch.eye(4, dtype=torch.float32, device=batch["target"]["image"].device)
+                tf_rotate = tf_rotate.broadcast_to((b, v, 4, 4)).clone()
+                tf_rotate[..., 0, 0] = c
+                tf_rotate[..., 0, 1] = -s
+                tf_rotate[..., 1, 0] = s
+                tf_rotate[..., 1, 1] = c
+                output_rotate = self.decoder.forward(
+                    encoder_output["gaussians"],
+                    batch["target"]["extrinsics"],
+                    batch["target"]["intrinsics"],
+                    repeat(batch["context"]["near"].min(), "-> b v", b=b, v=v),
+                    repeat(batch["context"]["far"].max(), "-> b v", b=b, v=v),
+                    (h, w),
+                    # depth_mode="depth", # did not implement depth rotate yet
+                    shift_trans=tf_rotate,
+                    trans_type="rotate"
+                )
+                images_prob_rotate = output_rotate.color[0].clone()
+
+                # Extract mask if available
+                rotate_mask = None
+                if output_rotate.mask is not None:
+                    rotate_mask = output_rotate.mask[0].clone()
+
+                # Create rotate-specific folder structure
+                rotate_folder = path / f"{scene:0>3}" / f"rotate_{rotate_angle}"
+                
+                if save_images and self.test_cfg.save_image:
+                    for index, color in zip(batch["target"]["index"][0], images_prob_rotate):
+                        filename = f"pred_rotate/{batch_idx:0>6}_{index}.png"
+                        save_image(color, rotate_folder / filename)
+                    # Save mask if available
+                    if rotate_mask is n
+
+
+
+
