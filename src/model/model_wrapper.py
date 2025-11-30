@@ -1114,8 +1114,22 @@ class ModelWrapper(LightningModule):
                         filename = f"pred_rotate/{batch_idx:0>6}_{index}.png"
                         save_image(color, rotate_folder / filename)
                     # Save mask if available
-                    if rotate_mask is n
+                    if rotate_mask is not None:
+                        for index, mask in zip(batch["target"]["index"][0], rotate_mask):
+                            mask_img = mask.float()
+                            mask_filename = f"mask_rotate/{batch_idx:0>6}_{index}.png"
+                            save_image(mask_img.unsqueeze(0).repeat(3, 1, 1), rotate_folder / mask_filename)
 
+                # Store images for video generation (per rotation)
+                for prob_i in images_prob_rotate:
+                    self.prob_image_rotate_dict[rotate_angle].append(prob_i)
+                    self.prob_image_rotate.append(prob_i)  # Keep for backward compatibility
 
+                all_results.append({
+                    "scene": batch["scene"][0],
+                    "type": "rotate",
+                    "value": rotate_angle,
+                })
 
+        return all_results
 
