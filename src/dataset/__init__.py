@@ -1,30 +1,58 @@
+from pathlib import Path
+from dataclasses import dataclass
+from torch import nn
 from torch.utils.data import Dataset
 
-from ..misc.step_tracker import StepTracker
-from .dataset_re10k import DatasetRE10k, DatasetRE10kCfg
-from .dataset_dl3dv import DatasetDL3DV, DatasetDL3DVCfg
-from .types import Stage
-from .view_sampler import get_view_sampler
+from .types import DataShim, Stage
+from .waymo.waymo_byd_dataset import WaymoBydDataset, WaymoBydDatasetCfg
+from .waymo.waymo_dataset import WaymoDataset, WaymoDatasetCfg
+from .hypersim.hypersim_dataset import HypersimDataset, HypersimDatasetCfg
+from .realadsim.realadsim_dataset import RealADSimDataset, RealADSimDatasetCfg
 
 DATASETS: dict[str, Dataset] = {
-    "re10k": DatasetRE10k,
-    "dl3dv": DatasetDL3DV,
+    "waymo": WaymoDataset,
+    "waymobyd":WaymoBydDataset,
+    "hypersim": HypersimDataset,
+    "realadsim": RealADSimDataset,
 }
 
+DatasetCfg = WaymoDatasetCfg | HypersimDatasetCfg | RealADSimDatasetCfg | WaymoBydDatasetCfg
 
-DatasetCfg = DatasetRE10kCfg | DatasetDL3DVCfg
+@dataclass
+class DataLoaderStageCfg:
+    batch_size: int
+    num_workers: int
+    seed: int
+
+
+@dataclass
+class DataLoaderCfg:
+    train: DataLoaderStageCfg
+    val: DataLoaderStageCfg
+    test: DataLoaderStageCfg
+    
+    
+def get_data_shim(encoder: nn.Module) -> DataShim:
+    """Get functions that modify the batch. It's sometimes necessary to modify batches
+    outside the data loader because GPU computations are required to modify the batch or
+    because the modification depends on something outside the data loader.
+    """
+
+    shims: list[DataShim] = []
+    if hasattr(encoder, "get_data_shim"):
+        shims.append(encoder.get_data_shim())
+
+    def combined_shim(batch):
+        for shim in shims:
+            batch = shim(batch)
+        return batch
+
+    return combined_shim
 
 
 def get_dataset(
+    mode: str,
     cfg: DatasetCfg,
-    stage: Stage,
-    step_tracker: StepTracker | None,
 ) -> Dataset:
-    view_sampler = get_view_sampler(
-        cfg.view_sampler,
-        stage,
-        cfg.overfit_to_scene is not None,
-        cfg.cameras_are_circular,
-        step_tracker,
-    )
-    return DATASETS[cfg.name](cfg, stage, view_sampler)
+    return DATASETS[cfg.name](mode, cfg)
+

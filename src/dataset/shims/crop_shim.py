@@ -4,7 +4,6 @@ from einops import rearrange
 from jaxtyping import Float
 from PIL import Image
 from torch import Tensor
-import torch.nn.functional as F
 
 from ..types import AnyExample, AnyViews
 
@@ -27,18 +26,10 @@ def center_crop(
     images: Float[Tensor, "*#batch c h w"],
     intrinsics: Float[Tensor, "*#batch 3 3"],
     shape: tuple[int, int],
-    depths: None | Float[Tensor, "*#batch h w"],
-) -> (
-    tuple[
-        Float[Tensor, "*#batch c h_out w_out"],  # updated images
-        Float[Tensor, "*#batch 3 3"],  # updated intrinsics
-    ]
-    | tuple[
-        Float[Tensor, "*#batch c h_out w_out"],  # updated images
-        Float[Tensor, "*#batch 3 3"],  # updated intrinsics
-        Float[Tensor, "*#batch h_out w_out"],  # updated depths
-    ]
-):
+) -> tuple[
+    Float[Tensor, "*#batch c h_out w_out"],  # updated images
+    Float[Tensor, "*#batch 3 3"],  # updated intrinsics
+]:
     *_, h_in, w_in = images.shape
     h_out, w_out = shape
 
@@ -54,10 +45,6 @@ def center_crop(
     intrinsics[..., 0, 0] *= w_in / w_out  # fx
     intrinsics[..., 1, 1] *= h_in / h_out  # fy
 
-    if depths is not None:
-        depths = depths[..., :, row : row + h_out, col : col + w_out]
-        return images, intrinsics, depths
-
     return images, intrinsics
 
 
@@ -65,18 +52,10 @@ def rescale_and_crop(
     images: Float[Tensor, "*#batch c h w"],
     intrinsics: Float[Tensor, "*#batch 3 3"],
     shape: tuple[int, int],
-    depths: None | Float[Tensor, "*#batch h w"],
-) -> (
-    tuple[
-        Float[Tensor, "*#batch c h_out w_out"],  # updated images
-        Float[Tensor, "*#batch 3 3"],  # updated intrinsics
-    ]
-    | tuple[
-        Float[Tensor, "*#batch c h_out w_out"],  # updated images
-        Float[Tensor, "*#batch 3 3"],  # updated intrinsics
-        Float[Tensor, "*#batch h_out w_out"],  # updated depths
-    ]
-):
+) -> tuple[
+    Float[Tensor, "*#batch c h_out w_out"],  # updated images
+    Float[Tensor, "*#batch 3 3"],  # updated intrinsics
+]:
     *_, h_in, w_in = images.shape
     h_out, w_out = shape
     assert h_out <= h_in and w_out <= w_in
@@ -93,22 +72,11 @@ def rescale_and_crop(
     images = torch.stack([rescale(image, (h_scaled, w_scaled)) for image in images])
     images = images.reshape(*batch, c, h_scaled, w_scaled)
 
-    # reshape and crop depth as well when available
-    if depths is not None:
-        depths = F.interpolate(
-            depths.unsqueeze(1),
-            size=(h_scaled, w_scaled),
-            mode="bilinear",
-            align_corners=True,
-        ).squeeze(1)
-
-    return center_crop(images, intrinsics, shape, depths=depths)
+    return center_crop(images, intrinsics, shape)
 
 
 def apply_crop_shim_to_views(views: AnyViews, shape: tuple[int, int]) -> AnyViews:
-    images, intrinsics = rescale_and_crop(
-        views["image"], views["intrinsics"], shape, depths=None
-    )
+    images, intrinsics = rescale_and_crop(views["image"], views["intrinsics"], shape)
     return {
         **views,
         "image": images,
@@ -123,3 +91,5 @@ def apply_crop_shim(example: AnyExample, shape: tuple[int, int]) -> AnyExample:
         "context": apply_crop_shim_to_views(example["context"], shape),
         "target": apply_crop_shim_to_views(example["target"], shape),
     }
+
+

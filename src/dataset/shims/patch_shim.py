@@ -15,6 +15,8 @@ def apply_patch_shim_to_views(views: BatchedViews, patch_size: int) -> BatchedVi
     # Center-crop the image.
     image = views["image"][:, :, :, row : row + h_new, col : col + w_new]
 
+    # import ipdb
+    # ipdb.set_trace()
     # Adjust the intrinsics to account for the cropping.
     intrinsics = views["intrinsics"].clone()
     intrinsics[:, :, 0, 0] *= w / w_new  # fx

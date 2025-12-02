@@ -17,6 +17,7 @@ def reflect_views(views: AnyViews) -> AnyViews:
     return {
         **views,
         "image": views["image"].flip(-1),
+        "depth": views["depth"].flip(-1),
         "extrinsics": reflect_extrinsics(views["extrinsics"]),
     }
 
@@ -35,3 +36,4 @@ def apply_augmentation_shim(
         "context": reflect_views(example["context"]),
         "target": reflect_views(example["target"]),
     }
+
