@@ -1,0 +1,45 @@
+# torch==2.5.1+cu121
+# --extra-index-url https://download.pytorch.org/whl/cu121
+# torchvision
+# xformers
+tqdm
+pytorch_lightning
+black
+ruff
+hydra-core
+jaxtyping
+beartype
+wandb
+einops
+colorama
+scikit-image
+colorspacious
+matplotlib
+moviepy
+imageio
+timm
+dacite
+lpips
+e3nn
+plyfile
+tabulate
+svg.py
+opencv-python
+sk-video
+termcolor
+# segment_anything
+ipdb
+roma
+bidict
+open3d
+tensorboard
+ffmpeg-python
+rich
+h5py
+# gsplat
+# submodules/diff-gaussian-rasterization_ms
+# submodules/diff-gaussian-rasterization
+# submodules/simple-knn
+# submodules/GroundingDINO
+# git+https://github.com/NVlabs/nvdiffrast.git
+
