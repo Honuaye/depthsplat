@@ -5,7 +5,7 @@ from typing import Literal, Optional, Type, TypeVar
 from dacite import Config, from_dict
 from omegaconf import DictConfig, OmegaConf
 
-from .dataset.data_module import DataLoaderCfg, DatasetCfg
+from .dataset import DataLoaderCfg, DatasetCfg
 from .loss import LossCfgWrapper
 from .model.decoder import DecoderCfg
 from .model.encoder import EncoderCfg
@@ -16,14 +16,10 @@ from .model.model_wrapper import OptimizerCfg, TestCfg, TrainCfg
 class CheckpointingCfg:
     load: Optional[str]  # Not a path, since it could be something like wandb://...
     every_n_train_steps: int
+    every_n_epochs: int
     save_top_k: int
     pretrained_model: Optional[str]
-    pretrained_monodepth: Optional[str]
-    pretrained_mvdepth: Optional[str]
-    pretrained_depth: Optional[str]
-    no_strict_load: bool
     resume: bool
-
 
 @dataclass
 class ModelCfg:
@@ -33,17 +29,16 @@ class ModelCfg:
 
 @dataclass
 class TrainerCfg:
-    max_steps: int
+    max_epochs: int
     val_check_interval: int | float | None
     gradient_clip_val: int | float | None
     num_sanity_val_steps: int
-    num_nodes: int
-
+    num_nodes: int = 1
 
 @dataclass
 class RootCfg:
     wandb: dict
-    mode: Literal["train", "test"]
+    mode: Literal["train", "test", "novel_view"]
     dataset: DatasetCfg
     data_loader: DataLoaderCfg
     model: ModelCfg
@@ -54,7 +49,6 @@ class RootCfg:
     test: TestCfg
     train: TrainCfg
     seed: int
-    use_plugins: bool
 
 
 TYPE_HOOKS = {
@@ -95,3 +89,5 @@ def load_typed_root_config(cfg: DictConfig) -> RootCfg:
         RootCfg,
         {list[LossCfgWrapper]: separate_loss_cfg_wrappers},
     )
+
+
