@@ -1,0 +1,12 @@
+/data/workspace/yhh/share_data/sgo/script/waymo/waymo_splits
+
+demo.txt  
+segment_list_train.txt  segment_list_val.txt  train_diverse.txt  train_dynamic.txt  train_static.txt  val_dynamic.txt
+segment_list_train.txt  segment_list_val.txt  train_diverse.txt  train_dynamic.txt  train_static.txt  val_dynamic.txt
+train_all.txt  (train_diverse.txt  train_dynamic.txt  train_static.txt   合并的结果)
+segment_list_test.txt    todo
+val_all_byd.txt  todo
+val_all.txt  todo
+
+
+

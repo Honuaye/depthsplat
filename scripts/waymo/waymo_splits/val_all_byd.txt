@@ -1,0 +1,8 @@
+# scene_id, seg_name, start_timestep, end_timestep, scene_type
+0,seg104481,0,-1,dynamic
+1,seg108687,0,-1,dynamic
+2,seg104486,0,-1,dynamic
+3,seg108685,0,-1,dynamic
+4,seg104484,0,-1,dynamic
+5,seg108683,0,-1,dynamic
+
