@@ -1,0 +1,34 @@
+name: waymo
+
+# data_path: data/waymo/processed
+# split_file: scripts/waymo/waymo_splits/train_all.txt
+data_path: data/waymo #data/waymo/processed
+split_file: scripts/waymo/waymo_splits/val_all_byd.txt # scripts/waymo/waymo_splits/train_all.txt
+
+# load_size: [320, 480] # for training
+# load_size: [1280, 1920] # waymo original resolution (warning: high memory usage)
+# load_size: [640, 960] # for demo
+
+
+# first frame for context, second frame for target (Training) dataset=[0,1],[1,2],[2,3],[3,4],[4,5]
+# first frame for input, second frame for target (Testing) dataset=[0,1],[2,3],[4,5],[6,7],[8,9]
+num_cams: 1
+num_frames: 2
+context_ids: [0]
+target_ids: [1]
+
+eval_scene_id: []
+# test_scene_ids_list: [3, 69, 232, 495]
+
+background_color: [0.0, 0.0, 0.0]
+
+transforms:
+  - _target_: src.dataset.transforms.Resize
+    keep_aspect_ratio: False
+    width: 756
+    height: 504
+    resize_target: True
+  - _target_: src.dataset.transforms.PrepareForNet
+  - _target_: src.dataset.transforms.RandomSample
+    pts_num: 1500
+    

@@ -1,0 +1,51 @@
+
+name: hypersim
+
+data_path: data/hypersim/processed/
+split_file: scripts/hypersim/hypersim_splits/metadata_images_split_scene_v1_mini.csv
+
+# load_size: [320, 480] # for training
+# load_size: [1280, 1920] # waymo original resolution (warning: high memory usage)
+# load_size: [640, 960] # for demo
+
+# first frame for context, second frame for target (Training) dataset=[0,1],[1,2],[2,3],[3,4],[4,5]
+# first frame for input, second frame for target (Testing) dataset=[0,1],[2,3],[4,5],[6,7],[8,9]
+num_cams: 1
+num_frames: 2
+context_ids: [0]
+target_ids: [1]
+
+eval_scene_id: []
+# test_scene_ids_list: [3, 69, 232, 495]
+
+background_color: [0.0, 0.0, 0.0]
+
+transforms:
+  - _target_: src.dataset.transforms.Resize
+    keep_aspect_ratio: False
+    width: 672
+    height: 504
+    resize_target: True
+  - _target_: src.dataset.transforms.PrepareForNet
+  - _target_: src.dataset.transforms.RandomSample
+    pts_num: 1500
+
+use_dynamic_selection: True  # Enable dynamic context/target selection
+min_overlap_ratio: 0.3  # Minimum overlap ratio for target selection
+max_distance_threshold: 10.0  # Maximum distance for camera pairs (meters)
+frustum_depth: 20.0  # Depth of camera frustum for overlap computation
+
+use_geometric_visibility: True  # Enable geometric visibility computation
+visibility_depth_tolerance: 0.1  # Depth tolerance for visibility checks
+random_pick_prob: 0.0  # Probability of picking from middle candidates
+
+# Performance optimization parameters
+enable_caching: True  # Enable caching of spatial indices
+cache_dir: cache/hypersim_spatial_index  # Directory to store cache files
+lazy_loading: False  # Enable lazy loading of spatial indices (recommended for many scenes)
+max_workers: 2048  # Number of workers for parallel processing (adjust based on CPU cores)
+precompute_frustums: True  # Precompute and cache frustum corners for better performance
+
+# Validation sampling parameters
+val_sample_step: 10  # Validation sampling step: 1=all frames, 10=every 10th frame
+

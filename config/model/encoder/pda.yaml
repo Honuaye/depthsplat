@@ -1,0 +1,33 @@
+name: sparse_promptda
+
+dino_checkpoint: checkpoints/dinov2/dinov2_vitl14_pretrain.pth
+sparse_promptda_checkpoint: checkpoints/PDAv2/depth_best.ckpt
+freeze_dino: true
+freeze_pda: true
+
+output_depth_only: false
+
+save_vis_depth: false
+
+# Guassian parameters
+init_sh_input_img: true
+
+gaussian_regressor_channels: 64
+
+num_surfaces: 1
+
+gaussian_adapter:
+  gaussian_scale_min: 1e-10
+  gaussian_scale_max: 3.
+  sh_degree: 2
+
+filter_flying_points: true  # 是否过滤周围没有近邻的3D点
+flying_neighbor_factor: 4.0  # 阈值 = 所有点最小邻域距离的中位数 * 该因子，超过则认为是飞点
+flying_adaptive_alpha: 1.0  # 远景保护相关参数 adaptive 模式: 局部阈值 = 基础阈值 * (depth/depth_median)^alpha
+
+# visualizer:
+#   num_samples: 8
+#   min_resolution: 256
+#   export_ply: false
+
+

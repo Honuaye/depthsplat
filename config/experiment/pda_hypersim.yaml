@@ -1,0 +1,56 @@
+defaults:
+  - override /dataset: hypersim
+  - override /model/encoder: pda
+  - override /model/decoder: gsplat
+  - override /loss: [mse, lpips]
+
+wandb:
+  name: pda_hypersim
+  tags: [hypersim, gsplat, single_view]
+  mode: online
+
+data_loader:
+  train:
+    num_workers: 4
+    batch_size: 2
+
+trainer:
+  max_epochs: 50
+  val_check_interval: 0.5
+  gradient_clip_val: 0.5
+  num_sanity_val_steps: 1
+
+output_dir: null
+
+checkpointing:
+  load: null
+  # every_n_train_steps: 500
+  every_n_epochs: 1
+  # resume: true
+
+model:
+  encoder:
+    freeze_dino: true
+    freeze_pda: true
+
+optimizer:
+  lr: 1.e-4
+  T_0: 2000
+  T_mult: 1
+  warm_up_steps: 200 # Not used with CosineAnnealingWarmRestarts
+  weight_decay: 0.01
+
+loss:
+  lpips:
+    apply_after_step: 0
+    weight: 0.3
+  mse:
+    weight: 0.7
+  
+test:
+  save_encoder_depth: false
+  save_gaussian: false
+  novel_view_video: true
+  novel_view_video_with_pcd: false
+  save_video: true
+
