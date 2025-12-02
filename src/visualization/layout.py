@@ -226,3 +226,55 @@ def resize(
         align_corners=False,
         antialias="bilinear",
     )[0]
+
+
+if __name__ == "__main__":
+    # Example usage
+    img1 = torch.rand(3, 100, 100)
+    img2 = torch.rand(3, 80, 120)
+    combined = hcat(img1, img2, align="center", gap=10, gap_color=0.5)
+    print(combined.shape)
+    bordered = add_border(combined, border=5, color=0.2)
+    print(bordered.shape)
+
+    # vcat
+    img3 = torch.rand(3, 50, 150)
+    combined_v = vcat(img1, img2, img3, align="center", gap=5, gap_color=0.3)
+    print(combined_v.shape)
+    bordered_v = add_border(combined_v, border=3, color=0.1)
+    print(bordered_v.shape)
+
+    # DEBUG
+    rgb = torch.rand(2, 3, 504, 672) # [view, channel, height, width]
+    print(vcat(*rgb).shape)
+
+    rgb = torch.rand(1, 3, 504, 672)
+    print(vcat(*rgb).shape)
+
+    rgb_1 = torch.rand(1, 3, 504, 672)
+    rgb_2 = torch.rand(1, 3, 504, 672)
+    rgb_3 = torch.rand(1, 3, 504, 672)
+
+    comparison = hcat(
+        vcat(*rgb_1),
+        vcat(*rgb_2),
+        vcat(*rgb_3),
+    )
+
+    print(comparison.shape)
+
+    import torchvision
+    torchvision.utils.save_image(comparison, "comparison.png")
+    
+    from src.visualization.annotation import add_label
+
+    comparison = hcat(
+        add_label(vcat(*rgb_1), "Context"),
+        add_label(vcat(*rgb_2), "Target (Ground Truth)"),
+        add_label(vcat(*rgb_3), "Target (Softmax)"),
+    )
+    
+    torchvision.utils.save_image(comparison, "comparison.png")
+
+
+
